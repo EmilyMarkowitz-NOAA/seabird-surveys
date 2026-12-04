@@ -1,103 +1,5 @@
-# Load libraries ---------------------------------------------------------------
-# Load all required packages once at the top of the script.
-library(googledrive) # Download files directly from Google Drive
-library(here)        # Build file paths relative to your R project folder
-library(ggplot2)     # Create data visualizations (plots)
-library(ggpmisc)     # Add regression equations and R-squared labels to ggplot2
-library(dplyr)       # Manipulate tables (select, filter, mutate, join, summarize)
-library(tidyr)       # Reshape tables (pivot wider/longer, split text, uncount rows)
-library(janitor)     # Clean messy column names into lowercase_with_underscores
-library(maps)        # Provide map coastline data for ggplot2::map_data()
 
-# Project folders --------------------------------------------------------------
-# Create "data" and "output" folders once if they do not already exist
-dir.create(here::here("data"), showWarnings = FALSE)
-dir.create(here::here("output"), showWarnings = FALSE)
-
-# Load data --------------------------------------------------------------------
-# Define the local file path where the downloaded Excel file will be saved
-loc <- here::here("data", "entered_data.xlsx")
-
-# Download the Google Sheet as an Excel file to the path stored in 'loc'
-googledrive::drive_download(
-  file = googledrive::as_id("https://docs.google.com/spreadsheets/d/1TyI34aX7gvGaSt9rTFOrvyHPioeIgYRRE_l4wc3yAaY/edit?gid=0#gid=0"), # Google Sheet URL
-  path = loc,      # Destination file path on your computer
-  overwrite = TRUE # Replace the local file if it already exists
-)
-
-# Get a vector of all sheet (tab) names inside the Excel workbook
-tbls <- readxl::excel_sheets(path = loc)
-
-# Loop through each sheet name one by one
-for (i in tbls) {
-  # Read the current sheet into a temporary data frame
-  temp <- readxl::read_xlsx(
-    path = loc,      # Path to the Excel file
-    sheet = i,       # Name of the current tab
-    col_names = TRUE # Treat the first row as column headers
-  ) |>
-    # Standardize column names (lowercase, spaces replaced with underscores)
-    janitor::clean_names()
-  
-  # Save 'temp' as a new object in R named after the lowercase sheet name
-  assign(value = temp, x = tolower(i))
-}
-
-# Wrangle data -----------------------------------------------------------------
-# Build one master analysis table ('dat') by cleaning and joining the raw sheets
-dat <- countdata |>
-  # Keep only the needed columns and rename two of them for clarity
-  dplyr::select(event = atsaid_number, common_name, count = count_inside50m) |>
-  # Convert the count column from text to numbers (non-numeric text becomes NA)
-  dplyr::mutate(count = as.numeric(count)) |>
-  # Remove rows with missing counts so uncount() does not throw an error
-  dplyr::filter(!is.na(count)) |>
-  # Expand each row so a count of 5 becomes 5 separate rows (1 row = 1 bird)
-  tidyr::uncount(count, .remove = FALSE) |>
-  # Join bird trait information (forage, depth, diet, etc.) using shared column names
-  dplyr::left_join(
-    birdgroups |>
-      # Replace missing 'time' values with "daytime"; keep existing values unchanged
-      dplyr::mutate(time = ifelse(is.na(time), "daytime", time)) |>
-      # Add a unique row ID so each species stays distinct during pivoting
-      dplyr::mutate(row_id = dplyr::row_number()) |>
-      # Split comma-separated food items into separate rows
-      tidyr::separate_longer_delim(food, delim = ",") |>
-      dplyr::mutate(
-        food = trimws(food), # Remove extra leading/trailing spaces around food names
-        present = TRUE       # Mark each listed food item as TRUE (present)
-      ) |>
-      # Turn each unique food item into its own TRUE/FALSE column
-      tidyr::pivot_wider(
-        names_from = food,     # New column names come from the 'food' values
-        values_from = present, # Cell values come from the 'present' column (TRUE)
-        values_fill = FALSE    # Fill absent food items with FALSE
-      ) |>
-      # Drop the helper row_id column and any "NA" food column if one was created
-      dplyr::select(-row_id, -dplyr::any_of("NA"))
-  ) |>
-  # Join environmental and survey metadata by the shared 'event' column
-  dplyr::left_join(
-    seabirdsurveydata |>
-      # Keep and rename environmental columns of interest
-      dplyr::select(
-        event = atsaid_number, project, month, year, time_obs,
-        start_lat, start_long, swell, wind_dir, sea_state,
-        sst = surface_temperature_degrees_celsius,
-        bt = bottom_temperature_degrees_celsius
-      )
-  ) |>
-  # Convert all numeric environmental columns from character text into numbers
-  dplyr::mutate(
-    dplyr::across(
-      .cols = c(year, month, time_obs, start_lat, start_long, swell, sea_state, sst, bt), # Columns to convert
-      .fns = as.numeric # Function to apply to each selected column
-    ) |> 
-      dplyr::mutate(
-        # Extract the hour from 24-hour HHMM format (e.g., 933 -> 9, 1636 -> 16)
-        hour_obs = time_obs %/% 100
-      )
-  )
+source(here::here("code", "data_wrangle.r"))
 
 # Regression Figures -----------------------------------------------------------
 # Define a reusable function that plots bird counts vs. environmental variables
@@ -190,6 +92,108 @@ pp_species <- plot_reg(dat, var00 = "species_group") # Plot grouped by species_g
 pp_forage  <- plot_reg(dat, var00 = "forage")        # Plot grouped by foraging strategy
 pp_time    <- plot_reg(dat, var00 = "time")          # Plot grouped by day vs. nocturnal
 pp_depth   <- plot_reg(dat, var00 = "depth")         # Plot grouped by feeding depth
+
+
+# Histogram Figures ------------------------------------------------------------
+
+# Define a reusable function that plots histograms of bird counts across environmental variables
+# Arguments:
+#   data  = the wrangled dataset where 1 row = 1 bird (e.g., dat)
+#   var00 = the name of the grouping column to fill bars by (as a text string)
+plot_hist <- function(data, type = "hist", var00 = "species_group") {
+
+  # Find which groups have more than 10 total bird observations in the dataset
+  keep_groups <- data |>
+    dplyr::rename(var00 = dplyr::all_of(var00)) |> # Temporarily rename chosen column to 'var00'
+    dplyr::count(var00) |>                         # Count total rows (birds) per group
+    dplyr::filter(!is.na(var00), n > 10)           # Keep only non-missing groups with > 10 birds
+
+  # Filter to valid groups and reshape environmental columns for faceting
+  # (No summarise needed: since 1 row = 1 bird, geom_histogram() counts birds directly)
+  plot_dat <- data |>
+    dplyr::rename(var00 = dplyr::all_of(var00)) |> # Rename the chosen grouping column to 'var00'
+    dplyr::semi_join(keep_groups, by = "var00") |> # Keep only rows belonging to 'keep_groups'
+    # Stack the 6 environmental columns into two columns ('variable' and 'value') for facet_wrap()
+    tidyr::pivot_longer(
+      cols = c(bt, sst, hour_obs, start_lat, swell, start_long), # Columns to stack
+      names_to = "variable", # Column storing the environmental variable name
+      values_to = "value"    # Column storing the numeric measurement
+    ) |>
+    # Drop rows with missing environmental values to avoid ggplot warnings
+    dplyr::filter(!is.na(value)) |>
+    # Replace short column codes with readable panel titles
+    dplyr::mutate(
+      variable = dplyr::case_when(
+        variable == "bt" ~ "Bottom Temperature (°C)",
+        variable == "sst" ~ "Surface Temperature (°C)",
+        variable == "hour_obs" ~ "Hour Observed (24hr)",
+        variable == "swell" ~ "Swell (m)",
+        variable == "start_long" ~ "Start Longitude (decimal degrees)",
+        variable == "start_lat" ~ "Start Latitude (decimal degrees)"
+      )
+    )
+
+  if (type == "hist") {
+  # # Build the multi-panel overlapping histogram
+  pp1 <- ggplot(
+    data = plot_dat,
+    mapping = aes(x = value, fill = var00, color = var00)
+  ) +
+    # Semi-transparent fill with no bar borders
+    geom_histogram(
+      bins = 20,
+      position = "identity",
+      alpha = 0.3,
+      color = NA
+    ) +
+    # Stepped outline tracing the top of the histogram bins
+    geom_step(
+      stat = "bin",
+      bins = 20,
+      direction = "mid",
+      linewidth = 0.8
+    ) +
+    facet_wrap(~ variable, scales = "free_x") +
+    labs(x = NULL, y = "Bird Count", fill = "", color = "") +
+    theme_bw() +
+    theme(legend.position = "bottom")
+  } else if (type == "dens") {
+  # Desnsity plots
+  pp1 <- ggplot(
+    data = plot_dat,
+    mapping = aes(x = value, y = after_stat(count), fill = var00, color = var00)
+  ) +
+    geom_density(alpha = 0.3, linewidth = 0.8) +
+    facet_wrap(~ variable, scales = "free_x") +
+    labs(x = NULL, y = "Bird Count", fill = "", color = "") +
+    theme_bw() +
+    theme(legend.position = "bottom")
+}
+  # Save the plot as a PNG file named after the grouping variable
+  ggsave(
+    filename = here::here("output", paste0(type, "_", var00, ".png")), # Output file path
+    plot = pp1, # Plot object to save
+    height = 7, # Image height in inches
+    width = 9   # Image width in inches
+  )
+
+  # Return the plot object so it can also be viewed directly in RStudio
+  return(pp1)
+}
+
+# Run the histogram function for four different grouping variables -------------
+type = "hist"
+hist_species <- plot_hist(dat, type, var00 = "species_group") # Histogram grouped by species_group
+hist_forage  <- plot_hist(dat, type, var00 = "forage")        # Histogram grouped by foraging strategy
+hist_time    <- plot_hist(dat, type, var00 = "time")          # Histogram grouped by day vs. nocturnal
+hist_depth   <- plot_hist(dat, type, var00 = "depth")         # Histogram grouped by feeding depth
+
+type = "dens"
+dens_species <- plot_hist(dat, type, var00 = "species_group") # Histogram grouped by species_group
+dens_forage  <- plot_hist(dat, type, var00 = "forage")        # Histogram grouped by foraging strategy
+dens_time    <- plot_hist(dat, type, var00 = "time")          # Histogram grouped by day vs. nocturnal
+dens_depth   <- plot_hist(dat, type, var00 = "depth")         # Histogram grouped by feeding depth
+
 
 # Distribution Maps ------------------------------------------------------------
 # Prepare the mapping dataset once so both maps use the exact same filtered birds
